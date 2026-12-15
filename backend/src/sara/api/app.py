@@ -35,6 +35,7 @@ from sara.core.config import Settings, get_settings
 from sara.core.logging import configure_logging, get_logger
 from sara.db.models import AgentRun, AuditLog, RunMetric, TaskNodeRecord, ToolPermission, Workspace
 from sara.db.session import DatabaseManager
+from sara.evals.benchmarks import BenchmarkRunner, BenchmarkSuiteReport
 from sara.infra.event_bus import EventBus
 from sara.infra.vector_store import (
     EPISODIC_COLLECTION,
@@ -73,6 +74,8 @@ class AppContainer:
             memory=self.memory,
             policy=self.policy,
         )
+        self.benchmarks = BenchmarkRunner(self.orchestrator)
+        self.latest_benchmark: BenchmarkSuiteReport | None = None
 
 
 def get_container(request: Request) -> AppContainer:
@@ -539,6 +542,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             for a in rows
         ]
+
+    # --- Evaluations & Telemetry Summary ---
+    @application.post(
+        "/api/v1/evals/run",
+        response_model=BenchmarkSuiteReport,
+        tags=["evals"],
+    )
+    async def run_benchmarks(container: ContainerDep) -> BenchmarkSuiteReport:
+        report = await container.benchmarks.run_suite()
+        container.latest_benchmark = report
+        return report
+
+    @application.get("/api/v1/evals/summary", tags=["evals"])
+    async def get_eval_summary(
+        container: ContainerDep,
+        db: DbSessionDep,
+    ) -> dict[str, object]:
+        runs = list(await db.scalars(select(AgentRun)))
+        metrics = list(await db.scalars(select(RunMetric)))
+        audits = list(await db.scalars(select(AuditLog)))
+        completed = sum(1 for r in runs if r.status == "completed")
+        fallbacks = sum(1 for m in metrics if m.fallback_triggered)
+        avg_latency = (
+            round(sum(m.latency_ms for m in metrics) / len(metrics), 2) if metrics else 0.0
+        )
+        return {
+            "total_runs": len(runs),
+            "completed_runs": completed,
+            "run_completion_rate": round((completed / len(runs)) * 100.0, 1) if runs else 0.0,
+            "total_model_calls": len(metrics),
+            "fallback_triggers": fallbacks,
+            "avg_model_latency_ms": avg_latency,
+            "total_audit_events": len(audits),
+            "latest_benchmark": (
+                container.latest_benchmark.model_dump()
+                if container.latest_benchmark is not None
+                else None
+            ),
+        }
 
     return application
 

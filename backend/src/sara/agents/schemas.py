@@ -100,6 +100,11 @@ class AgentState(TypedDict, total=False):
     workspace_id: str
     goal: str
     context: dict[str, Any]
+    hitl_enabled: bool
+    recalled_memories: dict[str, Any]
+    pending_approval: dict[str, Any] | None
+    approval_resolution: dict[str, Any] | None
+    tool_audit_events: list[dict[str, Any]]
     task_dag: list[dict[str, Any]]
     active_node_key: str | None
     next_agent: str

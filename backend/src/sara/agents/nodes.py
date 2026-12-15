@@ -53,6 +53,29 @@ def _append_telemetry(
     return items
 
 
+def _append_audit_event(
+    state: AgentState,
+    agent_role: str,
+    tool_name: str,
+    decision: str,
+    request_payload: dict[str, Any],
+    outcome_status: str,
+    duration_ms: float | None = None,
+) -> list[dict[str, Any]]:
+    items = list(state.get("tool_audit_events", []))
+    items.append(
+        {
+            "agent_role": agent_role,
+            "tool_name": tool_name,
+            "permission_decision": decision,
+            "request_payload": request_payload,
+            "outcome_status": outcome_status,
+            "duration_ms": duration_ms,
+        }
+    )
+    return items
+
+
 def _find_node(state: AgentState) -> tuple[int, dict[str, Any]]:
     tasks = [dict(t) for t in state.get("task_dag", [])]
     target_key = state.get("active_node_key")
@@ -195,6 +218,15 @@ class AgentNodes:
             "research",
             {"query": task["objective"], "max_results": 3, "allow_network": False},
         )
+        audit_events = _append_audit_event(
+            state,
+            "research",
+            "web_search",
+            "allowed" if tool_rec.allowed else "denied",
+            {"query": task["objective"]},
+            "success" if tool_rec.success else "failed",
+            tool_rec.duration_ms,
+        )
         tool_items = (
             tool_rec.output.model_dump().get("results", [])
             if tool_rec.success and tool_rec.output is not None
@@ -241,6 +273,7 @@ class AgentNodes:
         return {
             "task_dag": tasks,
             "evidence": evidence,
+            "tool_audit_events": audit_events,
             "step_count": state.get("step_count", 0) + 1,
             "telemetry": _append_telemetry(state, "research", llm_result.telemetry),
             "events": _append_event(
@@ -267,6 +300,15 @@ class AgentNodes:
             "python_sandbox",
             "analyst",
             {"code": sample_calc, "timeout_seconds": 5.0},
+        )
+        audit_events = _append_audit_event(
+            state,
+            "analyst",
+            "python_sandbox",
+            "allowed" if sandbox_rec.allowed else "denied",
+            {"code_length": len(sample_calc)},
+            "success" if sandbox_rec.success else "failed",
+            sandbox_rec.duration_ms,
         )
         computed_stdout = (
             sandbox_rec.output.model_dump().get("stdout", "").strip()
@@ -317,6 +359,7 @@ class AgentNodes:
         return {
             "task_dag": tasks,
             "analyses": analyses,
+            "tool_audit_events": audit_events,
             "step_count": state.get("step_count", 0) + 1,
             "telemetry": _append_telemetry(state, "analyst", llm_result.telemetry),
             "events": _append_event(
@@ -396,16 +439,73 @@ class AgentNodes:
         }
 
     async def execution_node(self, state: AgentState) -> dict[str, Any]:
-        """Run the latest CodePatch inside the isolated Python sandbox."""
+        """Run the latest CodePatch inside the isolated Python sandbox, honoring HITL gates."""
         tasks = [dict(t) for t in state.get("task_dag", [])]
         idx, task = _find_node(state)
-        patches = state.get("patches", [])
+        patches = list(state.get("patches", []))
 
         if patches:
-            latest_patch = patches[-1]
+            latest_patch = dict(patches[-1])
             combined_code = f"{latest_patch['code']}\n\n{latest_patch.get('test_code', '')}".strip()
         else:
             combined_code = "print('Execution check passed')\n"
+
+        # Check HITL approval gate before side-effecting/compute execution
+        resolution = state.get("approval_resolution")
+        if state.get("hitl_enabled") and resolution is None:
+            pending = {
+                "node_key": task["node_key"],
+                "agent_role": "execution",
+                "tool_name": "python_sandbox",
+                "risk_tier": "compute",
+                "code": combined_code,
+            }
+            return {
+                "status": "awaiting_approval",
+                "pending_approval": pending,
+                "step_count": state.get("step_count", 0) + 1,
+                "events": _append_event(
+                    state,
+                    "execution",
+                    "approval.required",
+                    f"Paused at HITL gate before running '{task['node_key']}'",
+                    pending,
+                ),
+            }
+
+        if resolution and resolution.get("edited_code"):
+            combined_code = str(resolution["edited_code"])
+
+        # Check workspace RBAC override injected into state context if present
+        denied_tools = set(state.get("context", {}).get("denied_tools", []))
+        if "execution:python_sandbox" in denied_tools:
+            audit_events = _append_audit_event(
+                state,
+                "execution",
+                "python_sandbox",
+                "denied",
+                {"code_length": len(combined_code)},
+                "blocked",
+                0.0,
+            )
+            task["status"] = "failed"
+            task["retry_count"] = int(task.get("retry_count", 0)) + 2
+            task["error"] = "Denied by workspace RBAC policy for execution:python_sandbox"
+            tasks[idx] = task
+            return {
+                "task_dag": tasks,
+                "tool_audit_events": audit_events,
+                "pending_approval": None,
+                "approval_resolution": None,
+                "step_count": state.get("step_count", 0) + 1,
+                "events": _append_event(
+                    state,
+                    "execution",
+                    "execution.blocked",
+                    task["error"],
+                    {"tool_name": "python_sandbox"},
+                ),
+            }
 
         rec = await self.tools.invoke(
             "python_sandbox",
@@ -422,6 +522,15 @@ class AgentNodes:
             exit_code=int(out_dict.get("exit_code", 1 if not rec.success else 0)),
             duration_ms=float(out_dict.get("duration_ms", rec.duration_ms)),
             timed_out=bool(out_dict.get("timed_out", False)),
+        )
+        audit_events = _append_audit_event(
+            state,
+            "execution",
+            "python_sandbox",
+            "allowed" if rec.allowed else "denied",
+            {"code_length": len(combined_code)},
+            "success" if exec_result.success else "failed",
+            exec_result.duration_ms,
         )
 
         if exec_result.success:
@@ -440,6 +549,9 @@ class AgentNodes:
         return {
             "task_dag": tasks,
             "executions": executions,
+            "tool_audit_events": audit_events,
+            "pending_approval": None,
+            "approval_resolution": None,
             "step_count": state.get("step_count", 0) + 1,
             "events": _append_event(
                 state,

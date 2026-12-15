@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sara-postgres
+    environment:
+      POSTGRES_USER: sara
+      POSTGRES_PASSWORD: sara_dev_password
+      POSTGRES_DB: sara
+    ports:
+      - "5432:5432"
+    volumes:
+      - sara_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sara -d sara"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: sara-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - sara_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    container_name: sara-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - sara_qdrant_data:/qdrant/storage
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: sara-backend
+    env_file:
+      - ../.env
+    environment:
+      SARA_USE_SQLITE_FALLBACK: "false"
+      SARA_DATABASE_URL: postgresql+asyncpg://sara:sara_dev_password@postgres:5432/sara
+      SARA_USE_INMEMORY_BUS_FALLBACK: "false"
+      SARA_REDIS_URL: redis://redis:6379/0
+      SARA_QDRANT_MODE: remote
+      SARA_QDRANT_URL: http://qdrant:6333
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+volumes:
+  sara_pg_data:
+  sara_redis_data:
+  sara_qdrant_data:

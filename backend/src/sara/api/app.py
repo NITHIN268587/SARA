@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,24 +16,30 @@ from sara.api.schemas import (
     HealthResponse,
     ReadinessResponse,
     RunCreate,
+    RunDetailResponse,
+    RunMetricResponse,
     RunResponse,
+    TaskNodeResponse,
+    ToolSummaryResponse,
     WorkspaceCreate,
     WorkspaceResponse,
 )
 from sara.core.config import Settings, get_settings
 from sara.core.logging import configure_logging, get_logger
-from sara.db.models import AgentRun, Workspace
+from sara.db.models import AgentRun, RunMetric, TaskNodeRecord, Workspace
 from sara.db.session import DatabaseManager
 from sara.infra.event_bus import EventBus
 from sara.infra.vector_store import VectorMemoryStore
 from sara.llm.router import HybridModelRouter
 from sara.llm.schemas import ModelSpec
+from sara.orchestrator.graph import SaraOrchestrator
+from sara.tools.defaults import build_default_tool_registry
 
 logger = get_logger(__name__)
 
 
 class AppContainer:
-    """Holds initialized Phase 1 infrastructure services attached to app.state."""
+    """Holds initialized SARA infrastructure, tools, and orchestration services."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -39,6 +47,8 @@ class AppContainer:
         self.bus = EventBus(settings)
         self.vectors = VectorMemoryStore(settings)
         self.router = HybridModelRouter(settings)
+        self.tools = build_default_tool_registry()
+        self.orchestrator = SaraOrchestrator(self.router, self.tools, self.bus)
 
 
 def get_container(request: Request) -> AppContainer:
@@ -56,6 +66,51 @@ async def get_db_session(container: ContainerDep) -> AsyncIterator[AsyncSession]
 
 
 DbSessionDep = Annotated[AsyncSession, Depends(get_db_session)]
+
+
+async def _build_run_detail(run: AgentRun, db: AsyncSession) -> RunDetailResponse:
+    """Load persisted tasks and telemetry metrics for an AgentRun."""
+    task_rows = await db.scalars(
+        select(TaskNodeRecord).where(TaskNodeRecord.run_id == run.id)
+    )
+    metric_rows = await db.scalars(
+        select(RunMetric).where(RunMetric.run_id == run.id)
+    )
+    return RunDetailResponse(
+        id=run.id,
+        workspace_id=run.workspace_id,
+        thread_id=run.thread_id,
+        goal=run.goal,
+        status=run.status,
+        current_agent=run.current_agent,
+        created_at=run.created_at,
+        completed_at=run.completed_at,
+        final_output=run.final_output,
+        tasks=[
+            TaskNodeResponse(
+                node_key=t.node_key,
+                title=t.title,
+                assigned_agent=t.assigned_agent,
+                depends_on=list(t.depends_on or []),
+                status=t.status,
+                retry_count=t.retry_count,
+                output_payload=t.output_payload,
+            )
+            for t in task_rows
+        ],
+        metrics=[
+            RunMetricResponse(
+                agent_role=m.agent_role,
+                provider=m.provider,
+                model_name=m.model_name,
+                prompt_tokens=m.prompt_tokens,
+                completion_tokens=m.completion_tokens,
+                latency_ms=m.latency_ms,
+                fallback_triggered=m.fallback_triggered,
+            )
+            for m in metric_rows
+        ],
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -131,6 +186,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/v1/models", response_model=list[ModelSpec], tags=["models"])
     async def list_model_routes(container: ContainerDep) -> list[ModelSpec]:
         return container.router.list_routes()
+
+    @application.get("/api/v1/tools", response_model=list[ToolSummaryResponse], tags=["tools"])
+    async def list_tools(container: ContainerDep) -> list[ToolSummaryResponse]:
+        return [
+            ToolSummaryResponse(
+                name=spec.name,
+                description=spec.description,
+                risk_tier=spec.risk_tier,
+                allowed_roles=sorted(spec.allowed_roles),
+            )
+            for spec in container.tools.list_tools()
+        ]
 
     @application.post(
         "/api/v1/workspaces",
@@ -213,6 +280,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             created_at=run.created_at,
         )
 
+    @application.post(
+        "/api/v1/runs/{run_id}/execute",
+        response_model=RunDetailResponse,
+        tags=["runs"],
+    )
+    async def execute_run(
+        run_id: str,
+        container: ContainerDep,
+        db: DbSessionDep,
+    ) -> RunDetailResponse:
+        existing = await db.get(AgentRun, run_id)
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+        run = await container.orchestrator.execute_and_persist(run_id=run_id, db=db)
+        return await _build_run_detail(run, db)
+
     @application.get("/api/v1/runs/{run_id}", response_model=RunResponse, tags=["runs"])
     async def get_run(
         run_id: str,
@@ -230,6 +313,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             current_agent=run.current_agent,
             created_at=run.created_at,
         )
+
+    @application.get(
+        "/api/v1/runs/{run_id}/detail",
+        response_model=RunDetailResponse,
+        tags=["runs"],
+    )
+    async def get_run_detail(
+        run_id: str,
+        db: DbSessionDep,
+    ) -> RunDetailResponse:
+        run = await db.get(AgentRun, run_id)
+        if run is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+        return await _build_run_detail(run, db)
+
+    @application.get("/api/v1/runs/{run_id}/stream", tags=["runs"])
+    async def stream_run_events(
+        run_id: str,
+        container: ContainerDep,
+    ) -> StreamingResponse:
+        async def _event_stream() -> AsyncIterator[str]:
+            async for event in container.bus.subscribe(f"run:{run_id}"):
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("event_type") == "run.finished":
+                    break
+
+        return StreamingResponse(_event_stream(), media_type="text/event-stream")
 
     return application
 

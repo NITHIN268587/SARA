@@ -45,3 +45,37 @@ class RunResponse(BaseModel):
     status: str
     current_agent: str | None
     created_at: datetime
+
+
+class TaskNodeResponse(BaseModel):
+    node_key: str
+    title: str
+    assigned_agent: str
+    depends_on: list[str]
+    status: str
+    retry_count: int
+    output_payload: dict[str, Any] | None
+
+
+class RunMetricResponse(BaseModel):
+    agent_role: str
+    provider: str
+    model_name: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    fallback_triggered: bool
+
+
+class RunDetailResponse(RunResponse):
+    completed_at: datetime | None = None
+    final_output: dict[str, Any] | None = None
+    tasks: list[TaskNodeResponse] = Field(default_factory=list)
+    metrics: list[RunMetricResponse] = Field(default_factory=list)
+
+
+class ToolSummaryResponse(BaseModel):
+    name: str
+    description: str
+    risk_tier: str
+    allowed_roles: list[str]

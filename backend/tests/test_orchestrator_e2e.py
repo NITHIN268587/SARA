@@ -49,7 +49,7 @@ async def test_api_execute_run_persists_tasks_and_metrics() -> None:
             tools_res = await client.get("/api/v1/tools")
             assert tools_res.status_code == 200
             tool_names = {t["name"] for t in tools_res.json()}
-            assert tool_names == {"web_search", "python_sandbox"}
+            assert {"web_search", "python_sandbox", "mcp_notes_read"}.issubset(tool_names)
 
             ws_res = await client.post("/api/v1/workspaces", json={"name": "phase2-ws"})
             assert ws_res.status_code == 201

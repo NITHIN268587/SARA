@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -35,6 +35,17 @@ class WorkspaceResponse(BaseModel):
 class RunCreate(BaseModel):
     workspace_id: str
     goal: str = Field(..., min_length=3)
+
+
+class ExecuteRunRequest(BaseModel):
+    hitl_enabled: bool = False
+    max_steps: int = Field(default=20, ge=1, le=50)
+
+
+class ApprovalRequest(BaseModel):
+    decision: Literal["approve", "edit", "reject"]
+    edited_code: str | None = None
+    feedback: str | None = None
 
 
 class RunResponse(BaseModel):
@@ -79,3 +90,47 @@ class ToolSummaryResponse(BaseModel):
     description: str
     risk_tier: str
     allowed_roles: list[str]
+
+
+class MemoryCreateRequest(BaseModel):
+    workspace_id: str
+    content: str = Field(..., min_length=3)
+    kind: str = "fact"
+
+
+class MemoryItemResponse(BaseModel):
+    id: str
+    collection: str
+    payload: dict[str, Any]
+
+
+class PermissionUpsertRequest(BaseModel):
+    workspace_id: str
+    agent_role: str
+    tool_name: str
+    risk_tier: Literal["read", "compute", "external_write", "destructive"] = "compute"
+    allowed: bool = True
+    requires_human_approval: bool = False
+
+
+class PermissionResponse(BaseModel):
+    id: str
+    workspace_id: str
+    agent_role: str
+    tool_name: str
+    risk_tier: str
+    allowed: bool
+    requires_human_approval: bool
+
+
+class AuditLogResponse(BaseModel):
+    id: str
+    run_id: str | None
+    agent_role: str
+    action_type: str
+    tool_name: str | None
+    permission_decision: str
+    request_payload: dict[str, Any]
+    outcome_status: str
+    duration_ms: float | None
+    created_at: datetime

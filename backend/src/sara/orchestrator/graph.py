@@ -4,15 +4,23 @@ from datetime import UTC, datetime
 from typing import Any
 
 from langgraph.graph import END, StateGraph
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sara.agents.nodes import AgentNodes
 from sara.agents.schemas import AgentState
 from sara.core.logging import get_logger
-from sara.db.models import AgentRun, RunMetric, TaskNodeRecord
+from sara.db.models import (
+    AgentRun,
+    CheckpointRecord,
+    RunMetric,
+    TaskNodeRecord,
+    ToolPermission,
+)
 from sara.infra.event_bus import EventBus
 from sara.llm.router import HybridModelRouter
+from sara.memory.manager import MemoryManager
+from sara.security.policy import PermissionPolicyEngine
 from sara.tools.defaults import build_default_tool_registry
 from sara.tools.registry import ToolRegistry
 
@@ -20,7 +28,10 @@ logger = get_logger(__name__)
 
 
 def _supervisor_node(state: AgentState) -> dict[str, Any]:
-    """Deterministic LangGraph supervisor routing tasks based on DAG & verdict state."""
+    """Deterministic LangGraph supervisor routing tasks based on DAG, HITL, & verdict state."""
+    if state.get("status") == "awaiting_approval" and state.get("pending_approval"):
+        return {"next_agent": "finalize", "status": "awaiting_approval"}
+
     step_count = state.get("step_count", 0)
     max_steps = state.get("max_steps", 20)
     if step_count >= max_steps:
@@ -61,7 +72,19 @@ def _supervisor_node(state: AgentState) -> dict[str, Any]:
 
 
 def _finalize_node(state: AgentState) -> dict[str, Any]:
-    """Assemble structured final deliverable once verification passes or halts."""
+    """Assemble structured final deliverable or preserve HITL awaiting_approval state."""
+    if state.get("status") == "awaiting_approval" and state.get("pending_approval"):
+        return {
+            "status": "awaiting_approval",
+            "final_output": {
+                "goal": state["goal"],
+                "status": "awaiting_approval",
+                "pending_approval": state.get("pending_approval"),
+                "tasks": state.get("task_dag", []),
+                "step_count": state.get("step_count", 0),
+            },
+        }
+
     verdict = state.get("verdict") or {}
     passed = bool(verdict.get("passed", False))
     final_status = "completed" if passed else state.get("status", "failed")
@@ -71,6 +94,7 @@ def _finalize_node(state: AgentState) -> dict[str, Any]:
     final_output = {
         "goal": state["goal"],
         "status": final_status,
+        "recalled_memories": state.get("recalled_memories", {}),
         "tasks": state.get("task_dag", []),
         "evidence": state.get("evidence", []),
         "analyses": state.get("analyses", []),
@@ -94,10 +118,14 @@ class SaraOrchestrator:
         router: HybridModelRouter,
         tools: ToolRegistry | None = None,
         bus: EventBus | None = None,
+        memory: MemoryManager | None = None,
+        policy: PermissionPolicyEngine | None = None,
     ) -> None:
         self.router = router
         self.tools = tools or build_default_tool_registry()
         self.bus = bus
+        self.memory = memory
+        self.policy = policy or PermissionPolicyEngine()
         self.nodes = AgentNodes(self.router, self.tools)
         self.graph = self._compile_graph()
 
@@ -131,19 +159,61 @@ class SaraOrchestrator:
         builder.add_edge("finalize", END)
         return builder.compile()
 
+    async def _stream_graph(self, state: AgentState, run_id: str) -> AgentState:
+        """Run graph.astream and publish newly added events to EventBus."""
+        emitted_count = len(state.get("events", []))
+        final_state: AgentState = dict(state)
+        async for chunk in self.graph.astream(state, stream_mode="values"):
+            final_state = chunk
+            events = chunk.get("events", [])
+            if self.bus is not None and len(events) > emitted_count:
+                for event in events[emitted_count:]:
+                    await self.bus.publish(f"run:{run_id}", event)
+                emitted_count = len(events)
+        return final_state
+
     async def run_state(
         self,
         run_id: str,
         workspace_id: str,
         goal: str,
         max_steps: int = 20,
+        hitl_enabled: bool = False,
+        context: dict[str, Any] | None = None,
     ) -> AgentState:
         """Execute the LangGraph workflow in memory and stream events to EventBus."""
+        recalled: dict[str, Any] = {"semantic": [], "episodic": []}
+        initial_events: list[dict[str, Any]] = []
+        if self.memory is not None:
+            recalled = self.memory.recall_for_goal(workspace_id, goal)
+            initial_events.append(
+                {
+                    "step": 0,
+                    "agent": "memory",
+                    "event_type": "memory.recalled",
+                    "message": (
+                        f"Recalled {len(recalled['semantic'])} semantic & "
+                        f"{len(recalled['episodic'])} episodic memories"
+                    ),
+                    "payload": {
+                        "semantic_count": len(recalled["semantic"]),
+                        "episodic_count": len(recalled["episodic"]),
+                    },
+                }
+            )
+            if self.bus is not None:
+                await self.bus.publish(f"run:{run_id}", initial_events[0])
+
         initial_state: AgentState = {
             "run_id": run_id,
             "workspace_id": workspace_id,
             "goal": goal,
-            "context": {},
+            "context": context or {},
+            "hitl_enabled": hitl_enabled,
+            "recalled_memories": recalled,
+            "pending_approval": None,
+            "approval_resolution": None,
+            "tool_audit_events": [],
             "task_dag": [],
             "active_node_key": None,
             "next_agent": "planner",
@@ -153,7 +223,7 @@ class SaraOrchestrator:
             "executions": [],
             "verdict": None,
             "telemetry": [],
-            "events": [],
+            "events": initial_events,
             "step_count": 0,
             "max_steps": max_steps,
             "replan_count": 0,
@@ -161,43 +231,16 @@ class SaraOrchestrator:
             "final_output": None,
             "status": "running",
         }
+        return await self._stream_graph(initial_state, run_id)
 
-        emitted_count = 0
-        final_state: AgentState = dict(initial_state)
-
-        async for chunk in self.graph.astream(initial_state, stream_mode="values"):
-            final_state = chunk
-            events = chunk.get("events", [])
-            if self.bus is not None and len(events) > emitted_count:
-                for event in events[emitted_count:]:
-                    await self.bus.publish(f"run:{run_id}", event)
-                emitted_count = len(events)
-
-        return final_state
-
-    async def execute_and_persist(
+    async def _persist_state(
         self,
-        run_id: str,
+        run: AgentRun,
+        final_state: AgentState,
         db: AsyncSession,
-        max_steps: int = 20,
+        audit_offset: int = 0,
     ) -> AgentRun:
-        """Run the workflow for an existing AgentRun and persist tasks, metrics, and outcome."""
-        run = await db.get(AgentRun, run_id)
-        if run is None:
-            raise ValueError(f"AgentRun '{run_id}' not found")
-
-        run.status = "running"
-        run.current_agent = "supervisor"
-        await db.commit()
-
-        final_state = await self.run_state(
-            run_id=run.id,
-            workspace_id=run.workspace_id,
-            goal=run.goal,
-            max_steps=max_steps,
-        )
-
-        # Replace task nodes and metrics cleanly for this run execution
+        """Persist task nodes, metrics, audit logs, checkpoints, and consolidated memories."""
         await db.execute(delete(TaskNodeRecord).where(TaskNodeRecord.run_id == run.id))
         await db.execute(delete(RunMetric).where(RunMetric.run_id == run.id))
 
@@ -230,9 +273,63 @@ class SaraOrchestrator:
                 )
             )
 
-        run.status = final_state.get("status", "failed")
+        for audit in final_state.get("tool_audit_events", [])[audit_offset:]:
+            await self.policy.record_audit(
+                db=db,
+                run_id=run.id,
+                agent_role=audit["agent_role"],
+                action_type="tool_call",
+                tool_name=audit["tool_name"],
+                permission_decision=audit["permission_decision"],
+                request_payload=audit.get("request_payload", {}),
+                outcome_status=audit["outcome_status"],
+                duration_ms=audit.get("duration_ms"),
+            )
+
+        run_status = final_state.get("status", "failed")
+        if run_status == "awaiting_approval":
+            db.add(
+                CheckpointRecord(
+                    run_id=run.id,
+                    thread_id=run.thread_id,
+                    step_index=int(final_state.get("step_count", 0)),
+                    node_name="execution",
+                    requires_approval=True,
+                    approval_status="pending",
+                    state_snapshot=dict(final_state),
+                )
+            )
+            run.status = "awaiting_approval"
+            run.current_agent = "execution"
+            run.final_output = final_state.get("final_output")
+            await db.commit()
+            await db.refresh(run)
+            if self.bus is not None:
+                await self.bus.publish(
+                    f"run:{run.id}",
+                    {
+                        "event_type": "run.awaiting_approval",
+                        "run_id": run.id,
+                        "status": run.status,
+                    },
+                )
+            return run
+
+        final_output = dict(final_state.get("final_output") or {})
+        if self.memory is not None and run_status in {"completed", "failed", "escalated"}:
+            consolidation = await self.memory.consolidate_run(
+                workspace_id=run.workspace_id,
+                run_id=run.id,
+                goal=run.goal,
+                status=run_status,
+                tasks=final_state.get("task_dag", []),
+                verdict=final_state.get("verdict"),
+            )
+            final_output["memory_consolidation"] = consolidation
+
+        run.status = run_status
         run.current_agent = "finalize"
-        run.final_output = final_state.get("final_output")
+        run.final_output = final_output
         run.completed_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(run)
@@ -248,3 +345,103 @@ class SaraOrchestrator:
             )
         logger.info("sara_run_finished", run_id=run.id, status=run.status)
         return run
+
+    async def _load_denied_tools(self, workspace_id: str, db: AsyncSession) -> list[str]:
+        rows = await db.scalars(
+            select(ToolPermission).where(
+                ToolPermission.workspace_id == workspace_id,
+                ToolPermission.allowed.is_(False),
+            )
+        )
+        return [f"{row.agent_role}:{row.tool_name}" for row in rows]
+
+    async def execute_and_persist(
+        self,
+        run_id: str,
+        db: AsyncSession,
+        max_steps: int = 20,
+        hitl_enabled: bool = False,
+    ) -> AgentRun:
+        """Run the workflow for an existing AgentRun and persist tasks, metrics, and outcome."""
+        run = await db.get(AgentRun, run_id)
+        if run is None:
+            raise ValueError(f"AgentRun '{run_id}' not found")
+
+        run.status = "running"
+        run.current_agent = "supervisor"
+        await db.commit()
+
+        denied_tools = await self._load_denied_tools(run.workspace_id, db)
+        final_state = await self.run_state(
+            run_id=run.id,
+            workspace_id=run.workspace_id,
+            goal=run.goal,
+            max_steps=max_steps,
+            hitl_enabled=hitl_enabled,
+            context={"denied_tools": denied_tools},
+        )
+        return await self._persist_state(run, final_state, db)
+
+    async def resume_from_approval(
+        self,
+        run_id: str,
+        decision: str,
+        db: AsyncSession,
+        edited_code: str | None = None,
+        feedback: str | None = None,
+    ) -> AgentRun:
+        """Resume a run paused at a Human-in-the-Loop approval checkpoint."""
+        run = await db.get(AgentRun, run_id)
+        if run is None:
+            raise ValueError(f"AgentRun '{run_id}' not found")
+
+        checkpoint = await db.scalar(
+            select(CheckpointRecord)
+            .where(
+                CheckpointRecord.run_id == run_id,
+                CheckpointRecord.requires_approval.is_(True),
+                CheckpointRecord.approval_status == "pending",
+            )
+            .order_by(CheckpointRecord.created_at.desc())
+        )
+        if checkpoint is None:
+            raise ValueError(f"No pending approval checkpoint found for run '{run_id}'")
+
+        await self.policy.record_audit(
+            db=db,
+            run_id=run.id,
+            agent_role="human",
+            action_type="human_approval",
+            tool_name="python_sandbox",
+            permission_decision=decision,
+            request_payload={"feedback": feedback, "edited": bool(edited_code)},
+            outcome_status="resolved",
+        )
+
+        snapshot: AgentState = dict(checkpoint.state_snapshot)
+        audit_offset = len(snapshot.get("tool_audit_events", []))
+
+        if decision == "reject":
+            checkpoint.approval_status = "rejected"
+            snapshot["status"] = "rejected"
+            snapshot["pending_approval"] = None
+            snapshot["final_output"] = {
+                "goal": run.goal,
+                "status": "rejected",
+                "feedback": feedback or "Rejected by human reviewer",
+                "tasks": snapshot.get("task_dag", []),
+            }
+            return await self._persist_state(run, snapshot, db, audit_offset=audit_offset)
+
+        checkpoint.approval_status = "approved"
+        snapshot["status"] = "running"
+        snapshot["approval_resolution"] = {
+            "decision": decision,
+            "edited_code": edited_code,
+            "feedback": feedback,
+        }
+        snapshot["pending_approval"] = None
+        await db.commit()
+
+        final_state = await self._stream_graph(snapshot, run.id)
+        return await self._persist_state(run, final_state, db, audit_offset=audit_offset)

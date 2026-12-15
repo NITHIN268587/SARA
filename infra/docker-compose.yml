@@ -62,6 +62,18 @@ services:
       qdrant:
         condition: service_started
 
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: sara-frontend
+    environment:
+      NEXT_PUBLIC_SARA_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
 volumes:
   sara_pg_data:
   sara_redis_data:

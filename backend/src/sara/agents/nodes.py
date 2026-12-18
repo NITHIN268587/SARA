@@ -191,7 +191,13 @@ class AgentNodes:
         if not dag.tasks:
             dag = _default_mock_dag(goal)
 
-        serialized_tasks = [t.model_dump() for t in dag.tasks]
+        valid_keys = {t.node_key for t in dag.tasks}
+        serialized_tasks: list[dict[str, Any]] = []
+        for task_item in dag.tasks:
+            data = task_item.model_dump()
+            data["status"] = "pending"
+            data["depends_on"] = [d for d in data.get("depends_on", []) if d in valid_keys and d != data["node_key"]]
+            serialized_tasks.append(data)
         return {
             "task_dag": serialized_tasks,
             "step_count": state.get("step_count", 0) + 1,
@@ -399,7 +405,7 @@ class AgentNodes:
             ],
         )
         patch: CodePatch = llm_result.output
-        if patch.code.startswith("mock_") or "def " not in patch.code:
+        if patch.code.startswith("mock_") or not patch.code.strip():
             patch = CodePatch(
                 node_key=task["node_key"],
                 language="python",

@@ -17,6 +17,19 @@ logger = get_logger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+def _extract_text(content: Any) -> str:
+    """Normalize string or content-block list responses from chat models."""
+    if isinstance(content, list):
+        parts = [
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        if parts:
+            return "".join(parts)
+    return str(content)
+
+
 class HybridModelRouter:
     """Routes agent roles to API/local/mock LangChain models with automatic fallback."""
 
@@ -150,7 +163,7 @@ class HybridModelRouter:
         async def _run(model: BaseChatModel) -> tuple[str, dict[str, Any]]:
             response = await model.ainvoke(msg_list)
             usage = getattr(response, "usage_metadata", None) or {}
-            return str(response.content), usage
+            return _extract_text(response.content), usage
 
         return await self._invoke_with_fallback(role, _run)
 

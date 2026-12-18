@@ -109,6 +109,7 @@ export interface EvalSummary {
   avg_model_latency_ms: number;
   total_audit_events: number;
   latest_benchmark: BenchmarkReport | null;
+  latest_adversarial: BenchmarkReport | null;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -175,5 +176,7 @@ export const saraApi = {
     }),
   listAuditLogs: () => request<AuditLogEntry[]>("/api/v1/audit-logs"),
   runBenchmarks: () => request<BenchmarkReport>("/api/v1/evals/run", { method: "POST" }),
+  runAdversarialBenchmarks: () =>
+    request<BenchmarkReport>("/api/v1/evals/adversarial", { method: "POST" }),
   getEvalSummary: () => request<EvalSummary>("/api/v1/evals/summary"),
 };

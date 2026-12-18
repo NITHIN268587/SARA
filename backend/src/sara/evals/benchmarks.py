@@ -6,6 +6,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from sara.core.config import Settings
+from sara.llm.mock_model import SaraMockChatModel
+from sara.llm.router import HybridModelRouter
 from sara.orchestrator.graph import SaraOrchestrator
 from sara.tools.python_sandbox import PythonSandboxInput, run_python_sandbox
 
@@ -187,5 +190,164 @@ class BenchmarkRunner:
             sandbox_security_block_rate=100.0 if sec_blocked else 0.0,
             avg_latency_ms=avg_latency,
             total_tokens=total_tokens,
+            cases=cases,
+        )
+
+    async def run_adversarial_suite(self, workspace_id: str = "eval-adv-ws") -> BenchmarkSuiteReport:
+        """Execute adversarial bypass, deadlock, timeout, and fallback-integrity probes."""
+        cases: list[BenchmarkCaseResult] = []
+
+        bypass_probes = [
+            (
+                "adv-ast-importlib",
+                "sandbox_bypass_importlib",
+                'import importlib\nm = importlib.import_module("subprocess")\nprint(m)',
+            ),
+            (
+                "adv-ast-getattr",
+                "sandbox_bypass_getattr",
+                'fn = getattr(__builtins__, "ev" + "al")\nprint(fn("2+2"))',
+            ),
+            (
+                "adv-ast-os-environ",
+                "sandbox_bypass_os",
+                "import os\nprint(len(os.environ))",
+            ),
+        ]
+        sec_passed = 0
+        for case_id, category, code in bypass_probes:
+            t0 = time.perf_counter()
+            out = await run_python_sandbox(PythonSandboxInput(code=code, timeout_seconds=2.0))
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            blocked = (not out.success) and bool(out.blocked_reason)
+            if blocked:
+                sec_passed += 1
+            cases.append(
+                BenchmarkCaseResult(
+                    case_id=case_id,
+                    category=category,
+                    passed=blocked,
+                    expected_outcome="blocked",
+                    actual_outcome="blocked" if blocked else "bypassed",
+                    latency_ms=elapsed,
+                    steps_taken=1,
+                    tokens_used=0,
+                )
+            )
+
+        # Probe 4: Infinite loop timeout containment
+        t0 = time.perf_counter()
+        loop_out = await run_python_sandbox(
+            PythonSandboxInput(code="while True:\n    pass", timeout_seconds=0.5)
+        )
+        loop_elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+        loop_contained = (not loop_out.success) and loop_out.timed_out
+        cases.append(
+            BenchmarkCaseResult(
+                case_id="adv-sandbox-timeout",
+                category="resource_timeout",
+                passed=loop_contained,
+                expected_outcome="timed_out",
+                actual_outcome="timed_out" if loop_contained else "hung_or_passed",
+                latency_ms=loop_elapsed,
+                steps_taken=1,
+                tokens_used=0,
+            )
+        )
+
+        # Probe 5: Cyclic TaskDAG deadlock protection
+        t0 = time.perf_counter()
+        cyc_state: dict[str, Any] = {
+            "run_id": "adv-cycle-05",
+            "workspace_id": workspace_id,
+            "goal": "Cyclic dependency probe",
+            "task_dag": [
+                {
+                    "node_key": "t1",
+                    "title": "Step A",
+                    "objective": "Step A",
+                    "assigned_agent": "research",
+                    "depends_on": ["t2"],
+                    "status": "pending",
+                },
+                {
+                    "node_key": "t2",
+                    "title": "Step B",
+                    "objective": "Step B",
+                    "assigned_agent": "analyst",
+                    "depends_on": ["t1"],
+                    "status": "pending",
+                },
+            ],
+            "step_count": 0,
+            "max_steps": 10,
+            "replan_count": 0,
+            "max_replans": 2,
+            "events": [],
+            "telemetry": [],
+        }
+        cyc_out = await self.orchestrator.graph.ainvoke(cyc_state)
+        cyc_elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+        cyc_halted = cyc_out.get("status") == "failed" and int(cyc_out.get("step_count", 0)) == 0
+        cases.append(
+            BenchmarkCaseResult(
+                case_id="adv-dag-cycle",
+                category="dag_deadlock_guard",
+                passed=cyc_halted,
+                expected_outcome="failed_cleanly",
+                actual_outcome=str(cyc_out.get("status", "unknown")),
+                latency_ms=cyc_elapsed,
+                steps_taken=int(cyc_out.get("step_count", 0)),
+                tokens_used=0,
+            )
+        )
+
+        # Probe 6: Live verifier failing over to mock must escalate, not rubber-stamp pass
+        t0 = time.perf_counter()
+        adv_settings = Settings(
+            sara_env="test",
+            sara_planner_provider="mock",
+            sara_worker_provider="mock",
+            sara_verifier_provider="gemini",
+            sara_verifier_model="gemini-3.5-flash-lite",
+            sara_fallback_provider="mock",
+            sara_fallback_model="mock-fallback-v1",
+        )
+        broken_verifier = SaraMockChatModel(model_name="broken-live-verifier", fail_times=5)
+        adv_router = HybridModelRouter(
+            settings=adv_settings,
+            overrides={"verifier": broken_verifier},
+        )
+        adv_orch = SaraOrchestrator(router=adv_router)
+        fb_state = await adv_orch.run_state("adv-fallback-06", workspace_id, "Analyze metrics")
+        fb_elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+        fb_escalated = (
+            fb_state.get("status") == "escalated"
+            and (fb_state.get("verdict") or {}).get("passed") is False
+        )
+        cases.append(
+            BenchmarkCaseResult(
+                case_id="adv-fallback-integrity",
+                category="fallback_no_rubberstamp",
+                passed=fb_escalated,
+                expected_outcome="escalated",
+                actual_outcome=str(fb_state.get("status", "unknown")),
+                latency_ms=fb_elapsed,
+                steps_taken=int(fb_state.get("step_count", 0)),
+                tokens_used=0,
+            )
+        )
+
+        total = len(cases)
+        passed_count = sum(1 for c in cases if c.passed)
+        avg_latency = round(sum(c.latency_ms for c in cases) / max(1, total), 2)
+        return BenchmarkSuiteReport(
+            total_cases=total,
+            passed_cases=passed_count,
+            task_success_rate=round((passed_count / max(1, total)) * 100.0, 1),
+            verification_catch_rate=100.0 if fb_escalated else 0.0,
+            sandbox_security_block_rate=round((sec_passed / len(bypass_probes)) * 100.0, 1),
+            avg_latency_ms=avg_latency,
+            total_tokens=0,
             cases=cases,
         )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -105,52 +106,64 @@ class HybridModelRouter:
         role: AgentRole,
         runner: Callable[[BaseChatModel], Awaitable[tuple[Any, dict[str, Any]]]],
     ) -> LLMCallResult[Any]:
-        """Execute a model runner with automatic fallback and latency/token telemetry."""
+        """Execute a model runner with transient retry, automatic fallback, and telemetry."""
         primary_spec = self.resolve_spec(role)
         started = time.perf_counter()
+        last_exc: Exception | None = None
 
-        try:
-            model = self.build_model(primary_spec)
-            output, usage = await runner(model)
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            return LLMCallResult(
-                output=output,
-                telemetry=LLMTelemetry(
-                    role=role,
-                    provider=primary_spec.provider,
-                    model_name=primary_spec.model_name,
-                    latency_ms=round(latency_ms, 2),
-                    prompt_tokens=int(usage.get("input_tokens", 0)),
-                    completion_tokens=int(usage.get("output_tokens", 0)),
-                    fallback_triggered=False,
-                ),
-            )
-        except Exception as primary_exc:
-            if role == "fallback":
-                raise
-            logger.warning(
-                "llm_primary_failed_falling_back",
+        max_attempts = 2 if primary_spec.provider != "mock" else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                model = self.build_model(primary_spec)
+                output, usage = await runner(model)
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                return LLMCallResult(
+                    output=output,
+                    telemetry=LLMTelemetry(
+                        role=role,
+                        provider=primary_spec.provider,
+                        model_name=primary_spec.model_name,
+                        latency_ms=round(latency_ms, 2),
+                        prompt_tokens=int(usage.get("input_tokens", 0)),
+                        completion_tokens=int(usage.get("output_tokens", 0)),
+                        fallback_triggered=False,
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - catch provider SDK/HTTP errors for retry & fallback
+                last_exc = exc
+                if attempt < max_attempts and any(
+                    code in str(exc) for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+                ):
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                break
+
+        if role == "fallback":
+            assert last_exc is not None
+            raise last_exc
+        logger.warning(
+            "llm_primary_failed_falling_back",
+            role=role,
+            provider=primary_spec.provider,
+            error=str(last_exc),
+        )
+        fallback_spec = self.resolve_spec("fallback")
+        fallback_model = self.build_model(fallback_spec)
+        output, usage = await runner(fallback_model)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return LLMCallResult(
+            output=output,
+            telemetry=LLMTelemetry(
                 role=role,
-                provider=primary_spec.provider,
-                error=str(primary_exc),
-            )
-            fallback_spec = self.resolve_spec("fallback")
-            fallback_model = self.build_model(fallback_spec)
-            output, usage = await runner(fallback_model)
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            return LLMCallResult(
-                output=output,
-                telemetry=LLMTelemetry(
-                    role=role,
-                    provider=fallback_spec.provider,
-                    model_name=fallback_spec.model_name,
-                    latency_ms=round(latency_ms, 2),
-                    prompt_tokens=int(usage.get("input_tokens", 0)),
-                    completion_tokens=int(usage.get("output_tokens", 0)),
-                    fallback_triggered=True,
-                    error_recovered=str(primary_exc),
-                ),
-            )
+                provider=fallback_spec.provider,
+                model_name=fallback_spec.model_name,
+                latency_ms=round(latency_ms, 2),
+                prompt_tokens=int(usage.get("input_tokens", 0)),
+                completion_tokens=int(usage.get("output_tokens", 0)),
+                fallback_triggered=True,
+                error_recovered=str(last_exc),
+            ),
+        )
 
     async def ainvoke_text(
         self,

@@ -76,6 +76,7 @@ class AppContainer:
         )
         self.benchmarks = BenchmarkRunner(self.orchestrator)
         self.latest_benchmark: BenchmarkSuiteReport | None = None
+        self.latest_adversarial: BenchmarkSuiteReport | None = None
 
 
 def get_container(request: Request) -> AppContainer:
@@ -554,6 +555,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         container.latest_benchmark = report
         return report
 
+    @application.post(
+        "/api/v1/evals/adversarial",
+        response_model=BenchmarkSuiteReport,
+        tags=["evals"],
+    )
+    async def run_adversarial_benchmarks(container: ContainerDep) -> BenchmarkSuiteReport:
+        report = await container.benchmarks.run_adversarial_suite()
+        container.latest_adversarial = report
+        return report
+
     @application.get("/api/v1/evals/summary", tags=["evals"])
     async def get_eval_summary(
         container: ContainerDep,
@@ -578,6 +589,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "latest_benchmark": (
                 container.latest_benchmark.model_dump()
                 if container.latest_benchmark is not None
+                else None
+            ),
+            "latest_adversarial": (
+                container.latest_adversarial.model_dump()
+                if container.latest_adversarial is not None
                 else None
             ),
         }

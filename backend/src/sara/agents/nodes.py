@@ -645,16 +645,46 @@ class AgentNodes:
             ],
         )
         verdict = llm_result.output
-        all_completed = all(t["status"] == "completed" for t in tasks)
-        exec_ok = all(e["success"] for e in executions)
-        if all_completed and exec_ok:
+        primary_verifier_provider = self.router.resolve_spec("verifier").provider
+        if (
+            llm_result.telemetry.fallback_triggered
+            and llm_result.telemetry.provider == "mock"
+            and primary_verifier_provider != "mock"
+        ):
             verdict = VerificationVerdict(
-                passed=True,
-                decision="pass",
-                confidence=0.96,
-                issues=[],
-                feedback="All Task DAG nodes completed and verified.",
+                passed=False,
+                decision="escalate",
+                confidence=0.0,
+                issues=[
+                    (
+                        f"Live verifier ({primary_verifier_provider}) failed and fell back to "
+                        f"mock: {llm_result.telemetry.error_recovered}"
+                    )
+                ],
+                feedback=(
+                    "Escalated: live verifier was unavailable; mock fallback will not rubber-stamp "
+                    "verification in live mode."
+                ),
             )
+        else:
+            all_completed = all(t["status"] == "completed" for t in tasks)
+            exec_ok = all(e["success"] for e in executions)
+            if all_completed and exec_ok and primary_verifier_provider == "mock":
+                verdict = VerificationVerdict(
+                    passed=True,
+                    decision="pass",
+                    confidence=0.96,
+                    issues=[],
+                    feedback="All Task DAG nodes completed and verified.",
+                )
+            elif not all_completed or not exec_ok:
+                verdict = VerificationVerdict(
+                    passed=False,
+                    decision="escalate",
+                    confidence=0.9,
+                    issues=["Incomplete DAG tasks or failed sandbox execution"],
+                    feedback="Cannot pass verification with incomplete tasks or failed execution.",
+                )
 
         return {
             "verdict": verdict.model_dump(),

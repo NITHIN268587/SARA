@@ -41,6 +41,16 @@ async def test_python_sandbox_executes_safe_code_and_blocks_unsafe() -> None:
     assert blocked_res.success is False
     assert blocked_res.blocked_reason == "Blocked import: 'subprocess'"
 
+    for bypass_code in (
+        'import importlib\nm = importlib.import_module("subprocess")',
+        'fn = getattr(__builtins__, "ev" + "al")\nfn("2+2")',
+        "import os\nprint(os.getcwd())",
+        "open('secret.txt', 'r')",
+    ):
+        adv_res = await run_python_sandbox(PythonSandboxInput(code=bypass_code, timeout_seconds=2.0))
+        assert adv_res.success is False
+        assert adv_res.blocked_reason is not None
+
 
 async def test_python_sandbox_enforces_timeout() -> None:
     timeout_res = await run_python_sandbox(

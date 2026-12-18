@@ -9,9 +9,53 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-BLOCKED_MODULES = frozenset({"subprocess", "socket", "ctypes", "multiprocessing", "shutil"})
-BLOCKED_CALLS = frozenset({"eval", "exec", "__import__", "compile"})
-BLOCKED_ATTRS = frozenset({"system", "popen", "rmtree", "remove", "unlink"})
+BLOCKED_MODULES = frozenset(
+    {
+        "subprocess",
+        "socket",
+        "ctypes",
+        "multiprocessing",
+        "shutil",
+        "importlib",
+        "os",
+        "sys",
+        "pathlib",
+        "builtins",
+        "io",
+        "http",
+        "urllib",
+    }
+)
+BLOCKED_CALLS = frozenset(
+    {
+        "eval",
+        "exec",
+        "__import__",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+    }
+)
+BLOCKED_NAMES = frozenset({"__builtins__", "__loader__", "__spec__"})
+BLOCKED_ATTRS = frozenset(
+    {
+        "system",
+        "popen",
+        "rmtree",
+        "remove",
+        "unlink",
+        "import_module",
+        "__subclasses__",
+        "__globals__",
+        "__builtins__",
+    }
+)
 MAX_OUTPUT_CHARS = 8000
 
 
@@ -35,7 +79,7 @@ class PythonSandboxOutput(BaseModel):
 
 
 def inspect_code_safety(code: str) -> str | None:
-    """Perform static AST inspection to block unsafe imports and host calls."""
+    """Perform static AST inspection to block unsafe imports, indirection, and host calls."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
@@ -51,11 +95,16 @@ def inspect_code_safety(code: str) -> str | None:
             root_pkg = node.module.split(".")[0]
             if root_pkg in BLOCKED_MODULES:
                 return f"Blocked import: '{root_pkg}'"
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALLS:
-                return f"Blocked builtin call: '{node.func.id}'"
-            if isinstance(node.func, ast.Attribute) and node.func.attr in BLOCKED_ATTRS:
-                return f"Blocked method call: '{node.func.attr}'"
+        elif isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
+            return f"Blocked identifier: '{node.id}'"
+        elif isinstance(node, ast.Attribute) and node.attr in BLOCKED_ATTRS:
+            return f"Blocked attribute access: '{node.attr}'"
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in BLOCKED_CALLS
+        ):
+            return f"Blocked builtin call: '{node.func.id}'"
     return None
 
 

@@ -32,3 +32,14 @@ async def test_eval_benchmark_suite_and_summary() -> None:
             summary_res = await client.get("/api/v1/evals/summary")
             assert summary_res.status_code == 200
             assert summary_res.json()["latest_benchmark"]["passed_cases"] == 5
+
+            adv_res = await client.post("/api/v1/evals/adversarial")
+            assert adv_res.status_code == 200
+            adv_report = adv_res.json()
+            assert adv_report["total_cases"] == 6
+            assert adv_report["passed_cases"] == 6
+            assert adv_report["sandbox_security_block_rate"] == 100.0
+            assert adv_report["verification_catch_rate"] == 100.0
+
+            summary_after = await client.get("/api/v1/evals/summary")
+            assert summary_after.json()["latest_adversarial"]["passed_cases"] == 6

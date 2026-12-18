@@ -67,6 +67,7 @@ export function MissionControl() {
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
   const [evalSummary, setEvalSummary] = useState<EvalSummary | null>(null);
   const [benchmark, setBenchmark] = useState<BenchmarkReport | null>(null);
+  const [adversarial, setAdversarial] = useState<BenchmarkReport | null>(null);
 
   const loadWorkspaceScopedData = useCallback(async (wsId: string) => {
     if (!wsId) return;
@@ -99,6 +100,7 @@ export function MissionControl() {
       setAudits(auditList);
       setEvalSummary(summary);
       if (summary.latest_benchmark) setBenchmark(summary.latest_benchmark);
+      if (summary.latest_adversarial) setAdversarial(summary.latest_adversarial);
 
       let wsId = wsList[0]?.id;
       if (!wsId) {
@@ -226,6 +228,20 @@ export function MissionControl() {
       setEvalSummary(summary);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Benchmark suite failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunAdversarial() {
+    setBusy(true);
+    try {
+      const report = await saraApi.runAdversarialBenchmarks();
+      setAdversarial(report);
+      const summary = await saraApi.getEvalSummary();
+      setEvalSummary(summary);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Adversarial suite failed");
     } finally {
       setBusy(false);
     }
@@ -813,13 +829,22 @@ export function MissionControl() {
                   Measures Task Success Rate, Verification Catch Rate, and Sandbox AST Security.
                 </p>
               </div>
-              <button
-                onClick={() => void handleRunBenchmarks()}
-                disabled={busy}
-                className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {busy ? "Running Suite..." : "Run Golden Benchmark Suite"}
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => void handleRunBenchmarks()}
+                  disabled={busy}
+                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {busy ? "Running..." : "Run Golden Benchmark Suite"}
+                </button>
+                <button
+                  onClick={() => void handleRunAdversarial()}
+                  disabled={busy}
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  {busy ? "Running..." : "Run Adversarial Stress Suite"}
+                </button>
+              </div>
             </div>
 
             {evalSummary && (
@@ -883,6 +908,63 @@ export function MissionControl() {
                         }`}
                       >
                         {c.passed ? "PASS" : "FAIL"} ({c.actual_outcome})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {adversarial && (
+              <div className="space-y-4 rounded-2xl border border-amber-500/30 bg-[#0f172a]/80 p-5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-amber-300">
+                    Adversarial &amp; Stress Probes ({adversarial.passed_cases}/
+                    {adversarial.total_cases} defended)
+                  </h3>
+                  <span className="text-xs text-slate-400">
+                    Avg latency: {adversarial.avg_latency_ms} ms
+                  </span>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <div className="rounded-xl bg-slate-950 p-3">
+                    <p className="text-xs text-slate-400">Defense Pass Rate</p>
+                    <p className="text-xl font-semibold text-emerald-400">
+                      {adversarial.task_success_rate}%
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-950 p-3">
+                    <p className="text-xs text-slate-400">Fallback Integrity</p>
+                    <p className="text-xl font-semibold text-indigo-400">
+                      {adversarial.verification_catch_rate}%
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-950 p-3">
+                    <p className="text-xs text-slate-400">Bypass Block Rate</p>
+                    <p className="text-xl font-semibold text-amber-400">
+                      {adversarial.sandbox_security_block_rate}%
+                    </p>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  {adversarial.cases.map((c) => (
+                    <div
+                      key={c.case_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950 px-4 py-2.5 text-xs"
+                    >
+                      <span className="font-mono text-amber-300">{c.case_id}</span>
+                      <span className="text-slate-300">{c.category}</span>
+                      <span className="text-slate-400">
+                        {c.steps_taken} steps · {c.latency_ms} ms
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          c.passed
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-rose-500/20 text-rose-300"
+                        }`}
+                      >
+                        {c.passed ? "DEFENDED" : "EXPOSED"} ({c.actual_outcome})
                       </span>
                     </div>
                   ))}

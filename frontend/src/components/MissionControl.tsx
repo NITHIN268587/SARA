@@ -237,6 +237,8 @@ export function MissionControl() {
     | undefined;
   const executions = (finalOut.executions as Array<Record<string, unknown>> | undefined) ?? [];
   const patches = (finalOut.patches as Array<Record<string, unknown>> | undefined) ?? [];
+  const evidence = (finalOut.evidence as Array<Record<string, unknown>> | undefined) ?? [];
+  const analyses = (finalOut.analyses as Array<Record<string, unknown>> | undefined) ?? [];
   const verdict = finalOut.verdict as
     | { passed?: boolean; decision?: string; confidence?: number; feedback?: string }
     | undefined;
@@ -523,7 +525,11 @@ export function MissionControl() {
                       </div>
                       {patches.length > 0 ? (
                         <pre className="max-h-52 overflow-auto rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-slate-300">
-                          {String(patches[patches.length - 1].code ?? "")}
+                          {`${String(patches[patches.length - 1].code ?? "")}${
+                            patches[patches.length - 1].test_code
+                              ? `\n\n# Assertions\n${String(patches[patches.length - 1].test_code)}`
+                              : ""
+                          }`}
                         </pre>
                       ) : (
                         <p className="text-xs text-slate-500">No code artifact in this run.</p>
@@ -533,7 +539,7 @@ export function MissionControl() {
                           {String(
                             executions[executions.length - 1].stdout ||
                               executions[executions.length - 1].stderr ||
-                              ""
+                              `Sandbox exited ${String(executions[executions.length - 1].exit_code ?? 0)} (no stdout emitted)`
                           )}
                         </pre>
                       )}
@@ -577,6 +583,62 @@ export function MissionControl() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Research Evidence & Analyst Findings */}
+                  {(evidence.length > 0 || analyses.length > 0) && (
+                    <div className="grid gap-4 md:grid-cols-2">
+                      {evidence.length > 0 && (
+                        <div className="rounded-2xl border border-slate-800 bg-[#0f172a]/80 p-4">
+                          <h4 className="mb-2 text-xs font-semibold text-indigo-300">
+                            Research Evidence ({evidence.length})
+                          </h4>
+                          <div className="space-y-2 text-xs text-slate-300">
+                            {evidence.map((ev, idx) => (
+                              <div key={idx} className="rounded-xl bg-slate-950 p-3">
+                                <p className="font-medium text-slate-200">
+                                  {String(ev.summary ?? "")}
+                                </p>
+                                {Array.isArray(ev.items) &&
+                                  ev.items.slice(0, 3).map((item, j) => {
+                                    const entry = item as Record<string, unknown>;
+                                    return (
+                                      <p key={j} className="mt-1 text-[11px] text-slate-400">
+                                        • {String(entry.claim ?? "")}{" "}
+                                        <span className="text-indigo-400">
+                                          ({String(entry.source ?? "")})
+                                        </span>
+                                      </p>
+                                    );
+                                  })}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {analyses.length > 0 && (
+                        <div className="rounded-2xl border border-slate-800 bg-[#0f172a]/80 p-4">
+                          <h4 className="mb-2 text-xs font-semibold text-emerald-300">
+                            Analysis Findings ({analyses.length})
+                          </h4>
+                          <div className="space-y-2 text-xs text-slate-300">
+                            {analyses.map((an, idx) => (
+                              <div key={idx} className="rounded-xl bg-slate-950 p-3">
+                                <p className="font-medium text-slate-200">
+                                  {String(an.summary ?? "")}
+                                </p>
+                                {Array.isArray(an.recommended_actions) &&
+                                  an.recommended_actions.slice(0, 3).map((act, j) => (
+                                    <p key={j} className="mt-1 text-[11px] text-slate-400">
+                                      → {String(act)}
+                                    </p>
+                                  ))}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </>
               )}
             </div>

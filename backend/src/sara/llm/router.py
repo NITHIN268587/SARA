@@ -173,12 +173,21 @@ class HybridModelRouter:
         schema: type[T],
         messages: list[BaseMessage] | str,
     ) -> LLMCallResult[T]:
-        """Invoke a model bound to a Pydantic schema with automatic fallback."""
+        """Invoke a model bound to a Pydantic schema with automatic fallback & token telemetry."""
         msg_list = [HumanMessage(content=messages)] if isinstance(messages, str) else messages
 
         async def _run(model: BaseChatModel) -> tuple[T, dict[str, Any]]:
-            structured = model.with_structured_output(schema)
-            output = await structured.ainvoke(msg_list)
-            return output, {}
+            structured = model.with_structured_output(schema, include_raw=True)
+            result = await structured.ainvoke(msg_list)
+            if isinstance(result, dict) and "parsed" in result:
+                if result.get("parsing_error") is not None:
+                    raise ValueError(f"Structured output parsing error: {result['parsing_error']}")
+                parsed = result["parsed"]
+                if parsed is None:
+                    raise ValueError("Structured output returned None")
+                raw_msg = result.get("raw")
+                usage = getattr(raw_msg, "usage_metadata", None) or {}
+                return parsed, usage
+            return result, {}
 
         return await self._invoke_with_fallback(role, _run)

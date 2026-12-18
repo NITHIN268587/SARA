@@ -40,6 +40,8 @@ async def test_router_structured_output() -> None:
     assert isinstance(result.output, SamplePlanStep)
     assert result.output.agent == "research"
     assert result.telemetry.fallback_triggered is False
+    assert result.telemetry.prompt_tokens >= 1
+    assert result.telemetry.completion_tokens >= 1
 
 
 async def test_router_automatic_fallback_on_primary_failure() -> None:

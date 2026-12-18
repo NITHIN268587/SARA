@@ -103,6 +103,8 @@ class SaraMockChatModel(BaseChatModel):
     def with_structured_output(
         self,
         schema: dict[str, Any] | type[BaseModel],
+        *,
+        include_raw: bool = False,
         **kwargs: Any,
     ) -> Runnable[Any, Any]:
         """Return a runnable that produces a validated Pydantic instance or dict."""
@@ -114,18 +116,27 @@ class SaraMockChatModel(BaseChatModel):
                 else [AIMessage(content=str(prompt_input))]
             )
             msg = self._next_message(messages)
+            parsed: Any
             if isinstance(schema, type) and issubclass(schema, BaseModel):
                 if self.canned_response:
                     try:
-                        return schema.model_validate_json(self.canned_response)
+                        parsed = schema.model_validate_json(self.canned_response)
                     except ValidationError as exc:
                         logger.debug("mock_canned_schema_mismatch", error=str(exc))
-                return _synthesize_model(schema)
-            if self.canned_response:
+                        parsed = _synthesize_model(schema)
+                else:
+                    parsed = _synthesize_model(schema)
+            elif self.canned_response:
                 try:
-                    return json.loads(self.canned_response)
+                    parsed = json.loads(self.canned_response)
                 except json.JSONDecodeError as exc:
                     logger.debug("mock_canned_json_invalid", error=str(exc))
-            return {"raw": msg.content}
+                    parsed = {"raw": msg.content}
+            else:
+                parsed = {"raw": msg.content}
+
+            if include_raw:
+                return {"raw": msg, "parsed": parsed, "parsing_error": None}
+            return parsed
 
         return RunnableLambda(_run_structured)

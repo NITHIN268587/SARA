@@ -172,7 +172,9 @@ class AgentNodes:
                 content=(
                     "You are SARA's Planner Agent. Decompose the user's goal into a minimal, "
                     "ordered TaskDAG with explicit dependencies, assigned_agent "
-                    "(research|analyst|coding|execution), and testable acceptance_criteria."
+                    "(research|analyst|coding|execution), and testable acceptance_criteria. "
+                    "Whenever you include a 'coding' task, always follow it with an 'execution' "
+                    "task that depends on it so the code is tested in the Python sandbox."
                 )
             ),
             HumanMessage(
@@ -198,6 +200,22 @@ class AgentNodes:
             data["status"] = "pending"
             data["depends_on"] = [d for d in data.get("depends_on", []) if d in valid_keys and d != data["node_key"]]
             serialized_tasks.append(data)
+
+        coding_tasks = [t for t in serialized_tasks if t["assigned_agent"] == "coding"]
+        has_execution = any(t["assigned_agent"] == "execution" for t in serialized_tasks)
+        if coding_tasks and not has_execution:
+            last_coding = coding_tasks[-1]
+            serialized_tasks.append(
+                TaskNode(
+                    node_key="task-exec",
+                    title="Execute and verify generated code in sandbox",
+                    objective="Run generated CodePatch and unit assertions in isolated Python sandbox",
+                    assigned_agent="execution",
+                    depends_on=[last_coding["node_key"]],
+                    requires_execution=True,
+                    acceptance_criteria=["Sandbox execution completes with exit_code == 0"],
+                ).model_dump()
+            )
         return {
             "task_dag": serialized_tasks,
             "step_count": state.get("step_count", 0) + 1,
@@ -219,17 +237,19 @@ class AgentNodes:
         tasks = [dict(t) for t in state.get("task_dag", [])]
         idx, task = _find_node(state)
 
+        allow_network = bool(self.router.settings.sara_allow_live_web_search)
+        search_query = state["goal"] if len(state["goal"]) <= 120 else task["objective"]
         tool_rec = await self.tools.invoke(
             "web_search",
             "research",
-            {"query": task["objective"], "max_results": 3, "allow_network": False},
+            {"query": search_query, "max_results": 3, "allow_network": allow_network},
         )
         audit_events = _append_audit_event(
             state,
             "research",
             "web_search",
             "allowed" if tool_rec.allowed else "denied",
-            {"query": task["objective"]},
+            {"query": search_query, "allow_network": allow_network},
             "success" if tool_rec.success else "failed",
             tool_rec.duration_ms,
         )

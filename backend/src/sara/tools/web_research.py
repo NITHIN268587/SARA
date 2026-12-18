@@ -32,7 +32,10 @@ async def run_web_search(payload: WebSearchInput) -> WebSearchOutput:
     """Query Wikipedia/DuckDuckGo JSON endpoints when enabled, else return offline context."""
     if payload.allow_network:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(
+                timeout=6.0,
+                headers={"User-Agent": "SARA-Agentic-Platform/0.1 (https://github.com/NITHIN268587/SARA)"},
+            ) as client:
                 resp = await client.get(
                     "https://en.wikipedia.org/w/api.php",
                     params={

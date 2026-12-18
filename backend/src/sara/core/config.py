@@ -60,9 +60,10 @@ class Settings(BaseSettings):
     google_api_key: str | None = None
     ollama_base_url: str = "http://localhost:11434"
 
-    # Embeddings
+    # Embeddings & Tools
     sara_embedding_provider: Literal["hash", "openai", "ollama"] = "hash"
     sara_embedding_dim: int = 384
+    sara_allow_live_web_search: bool = True
 
     # LangSmith Observability
     langsmith_tracing: bool = False

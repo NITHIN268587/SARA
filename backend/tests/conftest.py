@@ -16,3 +16,4 @@ def force_mock_llm_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SARA_MEMORY_MODEL", "mock-memory-v1")
     monkeypatch.setenv("SARA_FALLBACK_PROVIDER", "mock")
     monkeypatch.setenv("SARA_FALLBACK_MODEL", "mock-fallback-v1")
+    monkeypatch.setenv("SARA_ALLOW_LIVE_WEB_SEARCH", "false")
